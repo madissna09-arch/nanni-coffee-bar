@@ -1,0 +1,79 @@
+name: NANNI live pruefen
+
+# Prueft jeden Morgen vor der Oeffnung die Kette, die ein Gast wirklich laeuft:
+# Tischsticker -> Weiterleitung -> Simons Live-Fassung (nannisystem.pages.dev) -> Bestell-Datenbank.
+# Schlaegt ein Schritt fehl, schlaegt der Job fehl und GitHub schickt eine Mail.
+#
+# Bewusst NICHT geprueft wird, ob der Laden gerade geoeffnet ist oder Bestellen freigegeben ist
+# (Ruhetag, Theke noch nicht gestartet) - das ist kein Fehler und soll keine Mail ausloesen.
+#
+# Adresse und Schluessel der Datenbank werden zur Laufzeit aus der Live-Seite gelesen,
+# damit die Pruefung nicht bricht, wenn Simon dort etwas aendert. Beide stehen ohnehin
+# oeffentlich im Browser-Code. Die Pruefung ist nur lesend, sie legt nie eine Bestellung an.
+
+on:
+  schedule:
+    - cron: '0 7 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  pruefen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      STICKER: https://madissna09-arch.github.io/nanni-coffee-bar/tisch/
+      LIVE: https://nannisystem.pages.dev
+    steps:
+      - name: Kette vom Sticker bis zur Datenbank
+        run: |
+          set -euo pipefail
+          hole() { curl -sS --fail --max-time 30 --retry 2 --retry-delay 5 "$@"; }
+
+          echo "1) Weiterleitung der Tischsticker lesen"
+          seite=$(hole "$STICKER")
+          ziel=$(printf '%s' "$seite" | grep -oE 'location\.replace\("[^"]+"' | head -1 | sed 's/location\.replace("//; s/"$//')
+          test -n "$ziel" || { echo "FEHLER: kein Weiterleitungsziel in $STICKER gefunden"; exit 1; }
+          echo "   Ziel: $ziel"
+          code=$(printf '%s' "$ziel" | grep -oE 't=[A-Za-z0-9]+' | head -1 | cut -d= -f2)
+          test -n "$code" || { echo "FEHLER: im Ziel steht kein Tischcode"; exit 1; }
+
+          echo "2) Ziel der Sticker antwortet mit 200"
+          s=$(curl -s -o /dev/null -w '%{http_code}' -L --max-time 30 --retry 2 --retry-delay 5 "$ziel")
+          echo "   $s"
+          test "$s" = "200" || { echo "FEHLER: Gaeste landen auf $s statt 200"; exit 1; }
+
+          echo "3) Theke antwortet mit 200"
+          s=$(curl -s -o /dev/null -w '%{http_code}' -L --max-time 30 --retry 2 --retry-delay 5 "$LIVE/theke")
+          echo "   $s"
+          test "$s" = "200" || { echo "FEHLER: Theke antwortet mit $s"; exit 1; }
+
+          echo "4) Zugang zur Datenbank aus der Live-Seite lesen"
+          konfig=$(hole "$LIVE/bestellung/config.js")
+          SB=$(printf '%s' "$konfig" | grep -oE 'https://[a-z0-9]+\.supabase\.co' | head -1)
+          K=$(printf '%s' "$konfig" | grep -oE 'sb_publishable_[A-Za-z0-9_-]+' | head -1)
+          test -n "$SB" || { echo "FEHLER: keine Datenbank-Adresse in config.js"; exit 1; }
+          test -n "$K" || { echo "FEHLER: kein Schluessel in config.js"; exit 1; }
+          echo "   $SB"
+          rpc() { hole -X POST "$SB/rest/v1/rpc/$1" -H "apikey: $K" -H "Authorization: Bearer $K" -H 'content-type: application/json' -d "$2"; }
+
+          echo "5) Datenbank lehnt einen falschen Code ab"
+          a=$(rpc tisch_info '{"p_code":"gesundheitscheck-falsch"}')
+          echo "   $a"
+          printf '%s' "$a" | grep -Eq '"ok"[[:space:]]*:[[:space:]]*false' || { echo "FEHLER: unerwartete Antwort"; exit 1; }
+
+          echo "6) Der Code aus dem Sticker ist noch gueltig"
+          a=$(rpc tisch_info "{\"p_code\":\"$code\"}")
+          printf '%s' "$a" | grep -Eq '"ok"[[:space:]]*:[[:space:]]*true' \
+            || { echo "FEHLER: die Datenbank kennt den Code aus dem Sticker nicht mehr. Antwort: $a"; exit 1; }
+          echo "   ok, $(printf '%s' "$a" | grep -oE '\"id\":' | wc -l | tr -d ' ') Tische zur Auswahl"
+
+          echo "7) Speisekarte kommt aus der Datenbank"
+          a=$(rpc karte_stand '{}')
+          printf '%s' "$a" | grep -q '"extras"' \
+            || { echo "FEHLER: karte_stand liefert keine Karte. Anfang: $(printf '%s' "$a" | head -c 200)"; exit 1; }
+          echo "   ok"
+
+          echo
+          echo "Alles in Ordnung."
